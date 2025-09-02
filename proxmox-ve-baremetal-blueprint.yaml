@@ -1,0 +1,232 @@
+tosca_definitions_version: cloudify_dsl_1_3
+
+description: >
+  Roll out Proxmox VE on bare-metal using Proxmox Automated Installation.
+  Steps: render answer.toml -> build auto ISO -> (optional) serve ISO -> (optional) IPMI boot.
+
+imports:
+  - https://cloudify.co/spec/cloudify/6.3.0/types.yaml
+
+inputs:
+  # --- PVE / Answer file (global) ---
+  fqdn:
+    type: string
+    description: "Fully-qualified domain name of the host (e.g., pve01.example.lab)."
+  keyboard:
+    type: string
+    default: "de"
+  country:
+    type: string
+    default: "de"
+  timezone:
+    type: string
+    default: "Europe/Berlin"
+  mailto:
+    type: string
+    default: "root@example.lab"
+  root_password:
+    type: string
+    description: "Root password (plain). Use root_password_hashed instead in production."
+    default: ""
+  root_password_hashed:
+    type: string
+    description: "Optional: pre-hashed root password (mkpasswd -m sha-512)."
+    default: ""
+  root_ssh_keys:
+    type: list
+    default: []
+
+  # --- Network ---
+  network_source:
+    type: string
+    default: "from-dhcp"
+    constraints:
+      - valid_values: ["from-dhcp", "from-answer"]
+  cidr:
+    type: string
+    default: ""
+  gateway:
+    type: string
+    default: ""
+  dns:
+    type: string
+    default: ""
+
+  # --- Storage ---
+  filesystem:
+    type: string
+    default: "zfs"
+    constraints:
+      - valid_values: ["zfs", "ext4", "xfs", "btrfs"]
+  zfs_raid:
+    type: string
+    default: "raid1"
+  disk_list:
+    type: list
+    default: []     # Example: ["sda", "sdb"]
+  target_disk:
+    type: string
+    default: ""     # Example: "sda"  (for single-disk ext4/xfs/btrfs)
+
+  # --- Post-install hooks (optional) ---
+  postinst_webhook_url:
+    type: string
+    default: ""
+  postinst_cert_fingerprint:
+    type: string
+    default: ""
+  first_boot_source:
+    type: string
+    default: ""
+    description: 'e.g., "from-iso" if using a first-boot script packaged in ISO.'
+  first_boot_ordering:
+    type: string
+    default: "before-network"
+    constraints:
+      - valid_values: ["before-network", "after-network", "none"]
+
+  # --- ISO preparation mode ---
+  fetch_mode:
+    type: string
+    default: "iso"
+    constraints:
+      - valid_values: ["iso", "http"]
+    description: >
+      Where the installer fetches the answer file from.
+      "iso" embeds answer.toml inside ISO; "http" serves dynamically via HTTP(S).
+  pve_iso_url:
+    type: string
+    description: "URL to base Proxmox VE ISO (e.g., https://enterprise.proxmox.com/iso/proxmox-ve_8.x.iso)"
+  http_answer_baseurl:
+    type: string
+    default: ""
+    description: "Base URL to fetch answer.toml when fetch_mode=http (e.g., https://manager:8443/get_answer/)."
+
+  # --- Optional OOB boot via IPMI ---
+  ipmi_host:
+    type: string
+    default: ""
+  ipmi_user:
+    type: string
+    default: ""
+  ipmi_password:
+    type: string
+    default: ""
+  boot_via_ipmi:
+    type: boolean
+    default: false
+
+  # --- Local build/serve directories/ports on Cloudify Manager ---
+  work_dir:
+    type: string
+    default: /opt/pve-auto
+  serve_iso:
+    type: boolean
+    default: true
+  http_port:
+    type: integer
+    default: 8000
+
+node_templates:
+
+  answer_file:
+    type: cloudify.nodes.SoftwareComponent
+    properties:
+      work_dir: { get_input: work_dir }
+    interfaces:
+      cloudify.interfaces.lifecycle:
+        create:
+          implementation: scripts/render_answer.py
+          executor: central_deployment_agent
+          inputs:
+            work_dir: { get_property: [ SELF, work_dir ] }
+            params:
+              fqdn: { get_input: fqdn }
+              keyboard: { get_input: keyboard }
+              country: { get_input: country }
+              timezone: { get_input: timezone }
+              mailto: { get_input: mailto }
+              root_password: { get_input: root_password }
+              root_password_hashed: { get_input: root_password_hashed }
+              root_ssh_keys: { get_input: root_ssh_keys }
+              network_source: { get_input: network_source }
+              cidr: { get_input: cidr }
+              gateway: { get_input: gateway }
+              dns: { get_input: dns }
+              filesystem: { get_input: filesystem }
+              zfs_raid: { get_input: zfs_raid }
+              disk_list: { get_input: disk_list }
+              target_disk: { get_input: target_disk }
+              postinst_webhook_url: { get_input: postinst_webhook_url }
+              postinst_cert_fingerprint: { get_input: postinst_cert_fingerprint }
+              first_boot_source: { get_input: first_boot_source }
+              first_boot_ordering: { get_input: first_boot_ordering }
+
+  iso_builder:
+    type: cloudify.nodes.SoftwareComponent
+    relationships:
+      - type: cloudify.relationships.depends_on
+        target: answer_file
+    properties:
+      work_dir: { get_input: work_dir }
+    interfaces:
+      cloudify.interfaces.lifecycle:
+        create:
+          implementation: scripts/build_iso.sh
+          executor: central_deployment_agent
+          inputs:
+            work_dir: { get_property: [ SELF, work_dir ] }
+            fetch_mode: { get_input: fetch_mode }
+            pve_iso_url: { get_input: pve_iso_url }
+            http_answer_baseurl: { get_input: http_answer_baseurl }
+
+  http_server:
+    type: cloudify.nodes.WebServer
+    relationships:
+      - type: cloudify.relationships.depends_on
+        target: iso_builder
+    properties:
+      work_dir: { get_input: work_dir }
+      port: { get_input: http_port }
+      serve_iso: { get_input: serve_iso }
+    interfaces:
+      cloudify.interfaces.lifecycle:
+        start:
+          implementation: scripts/serve_http.sh
+          executor: central_deployment_agent
+          inputs:
+            work_dir: { get_property: [ SELF, work_dir ] }
+            port: { get_property: [ SELF, port ] }
+            serve_iso: { get_property: [ SELF, serve_iso ] }
+        stop:
+          implementation: scripts/stop_http.sh
+          executor: central_deployment_agent
+
+  ipmi_boot:
+    type: cloudify.nodes.SoftwareComponent
+    relationships:
+      - type: cloudify.relationships.depends_on
+        target: http_server
+    properties:
+      ipmi_host: { get_input: ipmi_host }
+      ipmi_user: { get_input: ipmi_user }
+      ipmi_password: { get_input: ipmi_password }
+      enabled: { get_input: boot_via_ipmi }
+    interfaces:
+      cloudify.interfaces.lifecycle:
+        start:
+          implementation: scripts/ipmi_boot_cdrom.sh
+          executor: central_deployment_agent
+          inputs:
+            ipmi_host: { get_property: [ SELF, ipmi_host ] }
+            ipmi_user: { get_property: [ SELF, ipmi_user ] }
+            ipmi_password: { get_property: [ SELF, ipmi_password ] }
+            enabled: { get_property: [ SELF, enabled ] }
+
+capabilities:
+  iso_path:
+    value: { get_attribute: [ iso_builder, iso_path ] }
+  iso_url:
+    value: { get_attribute: [ iso_builder, iso_url ] }
+  answer_path:
+    value: { get_attribute: [ answer_file, answer_path ] }

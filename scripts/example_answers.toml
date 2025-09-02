@@ -1,0 +1,24 @@
+[global]
+keyboard = "de"
+country  = "de"
+fqdn     = "pve01.example.lab"
+mailto   = "root@example.lab"
+timezone = "Europe/Berlin"
+root-password-hashed = "$6$...."        # or: root-password = "•••"
+root-ssh-keys = ["ssh-ed25519 AAAA..."]
+
+[network]
+source = "from-dhcp"
+
+[disk-setup]
+filesystem = "zfs"
+zfs.raid   = "raid1"
+disk-list  = ["sda", "sdb"]
+
+[post-installation-webhook]
+url = "https://ops.example.lab/proxmox/postinst"
+cert-fingerprint = "AA:E8:CB:95:..."
+
+[first-boot]
+source   = "from-iso"
+ordering = "before-network"
